@@ -526,7 +526,7 @@ var S = {
   chs: [], fil: [], fi: 0, pid: -1, tab: 'all', grp: 'all',
   favs: new Set(JSON.parse(localStorage.getItem('lounge-tv-favs') || '[]')),
   engine: null, engineP: null, urls: new Set(), cache: {},
-  sr: [], srP: 0, srF: [], hcOn: false, hcX: false, grpQ: '', ctrlHover: false,
+  sr: [], srP: 0, srF: [], gl: [], hcOn: false, hcX: false, grpQ: '', ctrlHover: false,
   allValidated: null
 };
 var PG = 50;
@@ -536,12 +536,14 @@ var PG = 50;
  * HLS.js is loaded eagerly from the <head>; other engines lazy-load on first use.
  * Channels may set kind="hls"|"dash"|"native"|"webtorrent"; inferKind() picks one from the URL otherwise.
  */
-function loadScript(src) {
+function loadScript(src, integrity) {
   if (!loadScript.done) loadScript.done = {};
   if (loadScript.done[src]) return loadScript.done[src];
   loadScript.done[src] = new Promise(function(resolve, reject) {
     var s = document.createElement('script');
     s.src = src; s.async = true;
+    // Lazy engines are third-party code: pin the exact file with SRI, as the <head> does for hls.js.
+    if (integrity) { s.integrity = integrity; s.crossOrigin = 'anonymous'; }
     s.onload = function() { resolve(); };
     s.onerror = function() { delete loadScript.done[src]; reject(new Error('Failed to load ' + src)); };
     document.head.appendChild(s);
@@ -565,6 +567,7 @@ var ENGINES = {
   },
   dash: {
     url: 'https://cdn.dashjs.org/v4.7.4/dash.all.min.js',
+    sri: 'sha384-fl7i8WZxcPlF9b1503+Gm+izr/2hpilydj0i/DlQTIafROZ1NP4rAWjyl6p3s1ev',
     ready: function() { return typeof dashjs !== 'undefined'; },
     attach: function(v, url, opts, cb) {
       var p = dashjs.MediaPlayer().create();
@@ -589,7 +592,10 @@ var ENGINES = {
     }
   },
   webtorrent: {
-    url: 'https://cdn.jsdelivr.net/npm/webtorrent@2/webtorrent.min.js',
+    // Last 1.x release: the UMD build that exposes the global and file.renderTo() used below.
+    // (webtorrent@2 has no /webtorrent.min.js — that URL 404s — and its dist build is ESM-only.)
+    url: 'https://cdn.jsdelivr.net/npm/webtorrent@1.9.7/webtorrent.min.js',
+    sri: 'sha384-oTt61We1oRUzsoC+3lcnJwVr/urtAOUZKXBN79Ybx/Qi/p83arPTRVE0/3F6r3Bi',
     ready: function() { return typeof WebTorrent !== 'undefined'; },
     attach: function(v, url, opts, cb) {
       var client = new WebTorrent();
@@ -641,7 +647,7 @@ function loadEngine(kind) {
   if (!e) return Promise.reject(new Error('Unknown engine: ' + kind));
   if (e.ready()) return Promise.resolve(e);
   if (!e.url) return Promise.reject(new Error(kind + ' not supported'));
-  return loadScript(e.url).then(function() {
+  return loadScript(e.url, e.sri).then(function() {
     if (!e.ready()) throw new Error(kind + ' failed to initialise');
     return e;
   });
@@ -734,8 +740,10 @@ function saveFavs() { localStorage.setItem('lounge-tv-favs', JSON.stringify([...
 function addUrl(url) { S.urls.add(url); }
 
 function logoHtml(ch, cls) {
-  var ini = ch.name.split(' ').map(function(w) { return w[0]; }).join('').substring(0, 2).toUpperCase();
-  return '<div class="' + cls + '">' + (ch.logo ? '<img src="' + ch.logo + '" onerror="this.parentElement.textContent=\'' + ini + '\'">' : ini) + '</div>';
+  // Channel fields come from third-party playlists: escape everything, and keep the
+  // initials out of the inline handler by reading them back from a data attribute.
+  var ini = escH(ch.name.split(' ').map(function(w) { return w[0]; }).join('').substring(0, 2).toUpperCase());
+  return '<div class="' + cls + '">' + (ch.logo ? '<img src="' + escH(ch.logo) + '" data-ini="' + ini + '" onerror="this.parentElement.textContent=this.dataset.ini">' : ini) + '</div>';
 }
 
 function importChannels(chs) {
@@ -868,11 +876,12 @@ function rF(tabFiltered) {
   var show = filtered.slice(0, 30);
   var more = filtered.length > 30 ? filtered.length - 30 : 0;
   var el = document.getElementById('flts');
+  S.gl = show.map(function(x) { return x.g; });
   el.innerHTML =
-    '<input class="fl-search" id="gq" placeholder="\u{1F50D} Filter groups..." value="' + (S.grpQ || '') + '" oninput="S.grpQ=this.value;ref();">' +
+    '<input class="fl-search" id="gq" placeholder="\u{1F50D} Filter groups..." value="' + escH(S.grpQ || '') + '" oninput="S.grpQ=this.value;ref();">' +
     '<div class="fl ' + (S.grp === 'all' ? 'on' : '') + '" onclick="sgrp(\'all\')">All (' + total + ')</div>' +
-    show.map(function(x) {
-      return '<div class="fl ' + (x.g === S.grp ? 'on' : '') + '" onclick="sgrp(\'' + escH(esc(x.g)) + '\')">' + escH(x.g) + ' (' + x.n + ')</div>';
+    show.map(function(x, i) {
+      return '<div class="fl ' + (x.g === S.grp ? 'on' : '') + '" onclick="sgrpI(' + i + ')">' + escH(x.g) + ' (' + x.n + ')</div>';
     }).join('') +
     (more ? '<div class="fl" style="color:var(--bl)">+' + more + ' more\u2026</div>' : '');
 }
@@ -897,6 +906,8 @@ function setTab(t) {
 }
 
 function sgrp(g) { S.grp = g; S.fi = 0; ref(); }
+// Group names are playlist data, so the filter chips pass an index, never the string itself.
+function sgrpI(i) { if (S.gl && i >= 0 && i < S.gl.length) sgrp(S.gl[i]); }
 
 function rL() {
   var el = document.getElementById('chls');
@@ -905,12 +916,12 @@ function rL() {
     return;
   }
   el.innerHTML = S.fil.map(function(ch, i) {
-    var st = ch.status || 'unk';
+    var st = STATUS_TEXT.hasOwnProperty(ch.status) ? ch.status : 'unk';
     var stT = STATUS_TEXT[st] || '';
     return '<div class="ci ' + (i === S.fi ? 'foc' : '') + ' ' + (S.pid === ch.id ? 'pla' : '') + '" onclick="play(' + i + ')">' +
       '<div class="cst ' + st + '" title="' + stT + '"></div>' +
       logoHtml(ch, 'cic') +
-      '<div class="cd"><div class="cnm">' + ch.name + '</div><div class="cg">' + ch.group + (st !== 'unk' ? ' \u00B7 ' + stT : '') + '</div></div>' +
+      '<div class="cd"><div class="cnm">' + escH(ch.name) + '</div><div class="cg">' + escH(ch.group) + (st !== 'unk' ? ' \u00B7 ' + stT : '') + '</div></div>' +
       '<div class="cha">' +
         '<button class="cf ' + (S.favs.has(ch.id) ? 'on' : '') + '" onclick="event.stopPropagation();togF(' + ch.id + ')">' + (S.favs.has(ch.id) ? '\u2605' : '\u2606') + '</button>' +
         '<button class="cx" onclick="event.stopPropagation();remCh(' + ch.id + ')">\u2715</button>' +
@@ -1167,7 +1178,7 @@ async function pick(k) {
     document.getElementById('src').textContent = ' \u2014 ' + chs.length;
     fltSR();
   } catch (e) {
-    document.getElementById('srl').innerHTML = '<div class="sr-msg">Failed: ' + e.message + '<br>Download & open locally.</div>';
+    document.getElementById('srl').innerHTML = '<div class="sr-msg">Failed: ' + escH(e.message) + '<br>Download &amp; open locally.</div>';
   }
 }
 
@@ -1179,7 +1190,6 @@ function fltSR() {
   if (q) r = r.filter(function(c) { return c.name.toLowerCase().indexOf(q) >= 0 || c.group.toLowerCase().indexOf(q) >= 0; });
   S.srF = r; rSR();
 }
-function esc(s) { return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'"); }
 function escH(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function rSR() {
   var r = S.srF, sh = (S.srP + 1) * PG, pg = r.slice(0, sh), more = r.length > sh;
@@ -1191,15 +1201,18 @@ function rSR() {
       '<span>' + pg.length + ' of ' + r.length + '</span>' +
       (newCount > 0 ? '<button class="rb add" onclick="addAllSR()" style="font-size:10px;padding:4px 12px;">+ Add all ' + newCount + ' new</button>' : '') +
     '</div>' +
-    pg.map(function(ch) {
+    pg.map(function(ch, i) {
+      // i indexes S.srF (pg is its prefix), so the handlers carry no playlist strings.
       var a = S.urls.has(ch.url);
       return '<div class="ri">' + logoHtml(ch, 'rl') +
-        '<div class="rif"><div class="rn">' + ch.name + '</div><div class="rm">' + ch.group + '</div></div>' +
-        '<div class="ra"><button class="rb play" onclick="playPip(\'' + esc(ch.name) + '\',\'' + esc(ch.url) + '\')">\u25B6</button>' +
-        '<button class="rb ' + (a ? 'done' : 'add') + '" onclick="' + (a ? '' : "addC('" + esc(ch.name) + "','" + esc(ch.group) + "','" + esc(ch.url) + "','" + esc(ch.logo) + "')") + '">' + (a ? '\u2713' : '+') + '</button></div></div>';
+        '<div class="rif"><div class="rn">' + escH(ch.name) + '</div><div class="rm">' + escH(ch.group) + '</div></div>' +
+        '<div class="ra"><button class="rb play" onclick="srPlay(' + i + ')">\u25B6</button>' +
+        '<button class="rb ' + (a ? 'done' : 'add') + '" onclick="' + (a ? '' : 'srAdd(' + i + ')') + '">' + (a ? '\u2713' : '+') + '</button></div></div>';
     }).join('') +
     (more ? '<div class="lm"><button onclick="S.srP++;rSR()">Load more (' + (r.length - sh) + ')</button></div>' : '');
 }
+function srPlay(i) { var ch = S.srF[i]; if (ch) playPip(ch.name, ch.url); }
+function srAdd(i) { var ch = S.srF[i]; if (ch) addC(ch.name, ch.group, ch.url, ch.logo); }
 function addC(n, g, u, l) {
   if (S.urls.has(u)) return;
   var ch = {name: n, group: g, url: u, logo: l || '', id: S.chs.length, status: 'unk'};
